@@ -1,4 +1,4 @@
-"""watch.deliver: copy this run's medium/high proposals into the RSI inbox.
+"""watch.deliver: copy this run's completed medium/high proposals into the RSI inbox.
 
 The inbox moved out of ~/.claude when that tree became a read-only
 projection (2026-10-29). Delivery treated a missing inbox as "skip, exit 0",
@@ -8,6 +8,7 @@ is a broken install, not an optional feature: it must fail the unit.
 """
 import os
 import time
+from datetime import date, timedelta
 
 from watch import deliver
 
@@ -41,6 +42,7 @@ def _setup(tmp_path):
 def test_medium_proposal_from_this_run_is_delivered(tmp_path):
     repo, inbox = _setup(tmp_path)
     start = time.time() - 1
+    _topic(repo, "model-landscape", "2026-12-07", mtime=start + 1)  # marked this run
     _proposal(repo, "2026-12-07-model-landscape.md", "medium")
 
     assert deliver.deliver(repo, inbox, start) == 0
@@ -82,17 +84,52 @@ def test_topic_path_traversal_is_refused(tmp_path):
     assert not (tmp_path / "skills").exists()
 
 
-def test_proposal_of_a_still_due_topic_is_held_back(tmp_path, capsys):
-    """A topic not yet marked is in flight: the run died between writing its
-    proposal and marking it. The next run redoes it and delivers that copy;
-    delivering this one too would leave a stale or duplicate inbox entry."""
+
+
+def _topic(repo, name, last_run, cadence=30, mtime=None):
+    (repo / "topics").mkdir(exist_ok=True)
+    p = repo / "topics" / f"{name}.md"
+    p.write_text(f"---\nname: {name}\ncadence_days: {cadence}\nlast_run: {last_run}\n---\n")
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return p
+
+
+def test_proposal_of_a_topic_not_marked_this_run_is_not_delivered(tmp_path, capsys):
+    """The run died between writing the proposal and marking its topic. The
+    run that redoes the topic delivers its own copy; this one is withheld,
+    and reported, so a lost finding is never silent."""
     repo, inbox = _setup(tmp_path)
-    (repo / "topics").mkdir()
-    (repo / "topics" / "model-landscape.md").write_text(
-        "---\nname: model-landscape\ncadence_days: 30\nlast_run: never\n---\n")
     start = time.time() - 1
+    _topic(repo, "model-landscape", "never", mtime=start - 3600)
+    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+
+    assert deliver.deliver(repo, inbox, start) != 0
+    assert list(inbox.iterdir()) == []
+    assert "not marked in this run" in capsys.readouterr().out
+
+
+def test_proposal_naming_no_marked_topic_is_not_delivered(tmp_path, capsys):
+    """A syntactically valid topic name that matches no topic marked in this
+    run (CodeRabbit PR 5): being absent from the due set proves nothing."""
+    repo, inbox = _setup(tmp_path)
+    start = time.time() - 1
+    _topic(repo, "other-topic", "2026-12-07", mtime=start + 1)
+    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+
+    assert deliver.deliver(repo, inbox, start) != 0
+    assert list(inbox.iterdir()) == []
+    assert "not marked in this run" in capsys.readouterr().out
+
+
+def test_topic_marked_this_run_but_due_again_is_delivered(tmp_path):
+    """Marked before midnight, delivered after: a cadence-1 topic is due again
+    by date, but it was completed in this run (CodeRabbit PR 5)."""
+    repo, inbox = _setup(tmp_path)
+    start = time.time() - 1
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    _topic(repo, "model-landscape", yesterday, cadence=1, mtime=start + 1)
     _proposal(repo, "2026-12-07-model-landscape.md", "high")
 
     assert deliver.deliver(repo, inbox, start) == 0
-    assert list(inbox.iterdir()) == []
-    assert "still due" in capsys.readouterr().out
+    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]

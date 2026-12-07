@@ -123,7 +123,7 @@ STUB_CLAUDE = """#!/usr/bin/env bash
 # Researches one topic (medium proposal + mark), then dies like a timeout.
 printf -- '---\\ntopic: t\\ndate: 2026-12-07\\nseverity: medium\\n---\\n\\nFinding.\\n' \\
   > proposals/2026-12-07-t.md
-uv run python3 -m watch.cli mark topics/t.md
+{uv} run python3 -m watch.cli mark topics/t.md
 exit 124
 """
 
@@ -133,7 +133,11 @@ def test_failed_claude_run_still_delivers_what_it_wrote(repo, tmp_path, inbox, s
     next run will not redo it and its delivery window starts later: anything
     not delivered now is never delivered. The unit must still fail."""
     stub = tmp_path / "stub-claude.sh"
-    stub.write_text(STUB_CLAUDE)
+    # The stub runs under the wrapper's fixed child PATH (BASE_PATH), which
+    # need not hold uv on every host: call uv by absolute path.
+    uv = shutil.which("uv")
+    assert uv, "uv not on the test's PATH"
+    stub.write_text(STUB_CLAUDE.replace("{uv}", uv))
     script = repo / "runner" / "run-watch.sh"
     text = script.read_text()
     assert text.count("\n    claude -p ") == 1, "claude invocation line changed shape"
