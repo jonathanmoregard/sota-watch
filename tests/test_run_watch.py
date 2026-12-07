@@ -117,3 +117,35 @@ def test_healthy_preflight_reaches_the_auth_step(repo, tmp_path, inbox, servers)
     r = _run(repo, tmp_path, inbox, servers)
     assert r.returncode != 0
     assert "token not readable" in r.stdout + r.stderr
+
+
+STUB_CLAUDE = """#!/usr/bin/env bash
+# Researches one topic (medium proposal + mark), then dies like a timeout.
+printf -- '---\\ntopic: t\\ndate: 2026-12-07\\nseverity: medium\\n---\\n\\nFinding.\\n' \\
+  > proposals/2026-12-07-t.md
+uv run python3 -m watch.cli mark topics/t.md
+exit 124
+"""
+
+
+def test_failed_claude_run_still_delivers_what_it_wrote(repo, tmp_path, inbox, servers):
+    """A run that dies after researching a topic has already marked it, so the
+    next run will not redo it and its delivery window starts later: anything
+    not delivered now is never delivered. The unit must still fail."""
+    stub = tmp_path / "stub-claude.sh"
+    stub.write_text(STUB_CLAUDE)
+    script = repo / "runner" / "run-watch.sh"
+    text = script.read_text()
+    assert text.count("\n    claude -p ") == 1, "claude invocation line changed shape"
+    script.write_text(text.replace("\n    claude -p ", f"\n    bash {stub} -p ", 1))
+    token = tmp_path / "token"
+    token.write_text("dummy")
+    _topic(repo, "never")
+
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
+                            "SOTA_WATCH_RSI_INBOX": str(inbox),
+                            "SOTA_WATCH_MCP_SERVERS": str(servers)})
+
+    assert r.returncode == 124, r.stdout + r.stderr
+    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-t.md"]
