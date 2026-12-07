@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import re
 import sys
+from datetime import date as _date
 from pathlib import Path
+
+from watch.topics import due_topics
 
 
 def deliver(repo: Path, inbox: Path, start: float) -> int:
@@ -25,6 +28,11 @@ def deliver(repo: Path, inbox: Path, start: float) -> int:
     if not inbox.is_dir():
         print(f"run-watch: RSI inbox {inbox} missing — cannot deliver")
         return 1
+    # Topics still due were not finished: the run died between writing the
+    # proposal and marking the topic. The run that redoes the topic delivers
+    # its own copy, so this one is held back rather than left as a stale or
+    # duplicate inbox entry. (The wrapper's completion gate fails the unit.)
+    still_due = {t.name for t in due_topics(repo / "topics", _date.today())}
     # A medium/high finding that is researched and written but never
     # reaches the inbox is exactly the silent-drop this project exists to
     # kill. So: any medium/high proposal from THIS run that fails to
@@ -65,6 +73,9 @@ def deliver(repo: Path, inbox: Path, start: float) -> int:
         if not date or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
             print(f"run-watch: UNDELIVERED {p.name} — bad date {date!r}")
             undelivered.append(p.name)
+            continue
+        if topic in still_due:
+            print(f"run-watch: held back {p.name} — topic {topic} still due (unfinished)")
             continue
         dst = inbox / f"{date}-sota-watch-{topic}.md"
         if dst.resolve().parent != inbox.resolve():

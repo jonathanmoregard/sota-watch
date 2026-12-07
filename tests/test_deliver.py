@@ -80,3 +80,19 @@ def test_topic_path_traversal_is_refused(tmp_path):
     assert deliver.deliver(repo, inbox, start) != 0
     assert list(inbox.iterdir()) == []
     assert not (tmp_path / "skills").exists()
+
+
+def test_proposal_of_a_still_due_topic_is_held_back(tmp_path, capsys):
+    """A topic not yet marked is in flight: the run died between writing its
+    proposal and marking it. The next run redoes it and delivers that copy;
+    delivering this one too would leave a stale or duplicate inbox entry."""
+    repo, inbox = _setup(tmp_path)
+    (repo / "topics").mkdir()
+    (repo / "topics" / "model-landscape.md").write_text(
+        "---\nname: model-landscape\ncadence_days: 30\nlast_run: never\n---\n")
+    start = time.time() - 1
+    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+
+    assert deliver.deliver(repo, inbox, start) == 0
+    assert list(inbox.iterdir()) == []
+    assert "still due" in capsys.readouterr().out
