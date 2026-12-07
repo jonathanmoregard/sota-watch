@@ -27,6 +27,9 @@ topics/*
 proposals/*
 !proposals/.gitkeep
 
+# Per-run completion record (watch/topics.py RUN_MARKS).
+.run-marks
+
 # Design/planning notes. These describe the stack being watched — repo paths,
 # model pins, architecture, product plans — i.e. the same private data as
 # topics/, just in prose.

@@ -19,7 +19,7 @@ from datetime import date
 from pathlib import Path
 
 from watch.prompt import research_prompt
-from watch.topics import TEMPLATE_NAME, due_topics, mark_run
+from watch.topics import RUN_MARKS, TEMPLATE_NAME, due_topics, mark_run, parse_topic
 
 TOPICS = Path("topics")
 
@@ -49,7 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "prompt":
         print(research_prompt(_topic_path(args.topic), Path(".")))
     elif args.cmd == "mark":
-        mark_run(_topic_path(args.topic), date.today())
+        path = _topic_path(args.topic)
+        mark_run(path, date.today())  # raises before writing on a bad topic
+        # Record completion only after the mark succeeded, by the topic's
+        # frontmatter name, which is what its proposals carry.
+        with Path(RUN_MARKS).open("a") as marks:
+            marks.write(parse_topic(path).name + "\n")
     return 0
 
 
