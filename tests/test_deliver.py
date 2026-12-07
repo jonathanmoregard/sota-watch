@@ -180,11 +180,12 @@ def test_failed_delivery_leaves_the_topic_unmarked(repo):
 
 def test_topic_names_with_spaces_are_refused(repo):
     """Round 4, deliver.py:38: a name like `foo bar` split into two marks.
-    There are no marks to split now, and a non-kebab name is refused."""
+    There are no marks to split now, and a non-kebab name is refused when
+    the topic file is read."""
     (repo / "topics" / "foo.md").write_text(TOPIC.format(name="foo bar"))
     (repo / "proposals" / "2026-12-07-foo bar.md").write_text(
         PROPOSAL.format(topic="foo", sev="high", body="b"))
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="kebab"):
         cli.main(["mark", "topics/foo.md"])
     assert list(_inbox(repo).iterdir()) == []
 
@@ -214,3 +215,11 @@ def test_marks_from_another_run_cannot_affect_delivery(repo):
     assert sorted(f.name for f in _inbox(repo).iterdir()) == [
         "2026-12-07-sota-watch-model-landscape.md", "2026-12-07-sota-watch-other.md"]
     assert not (repo / ".run-marks").exists()
+
+
+def test_non_kebab_topic_name_fails_before_research(repo, capsys):
+    """CodeRabbit PR 5: `due` used to list a topic `mark` can never complete,
+    so it was researched on every run. The topic file is refused when read."""
+    (repo / "topics" / "foo.md").write_text(TOPIC.format(name="foo bar"))
+    with pytest.raises(ValueError, match="kebab"):
+        cli.main(["due"])

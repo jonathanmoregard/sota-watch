@@ -1,11 +1,16 @@
 """Topic files: frontmatter parsing, due-selection, last_run updates."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
 _FM_DELIM = "---"
+
+# Topic names become file names (proposals/<date>-<name>.md and the inbox
+# copy), so they are restricted to kebab-case.
+KEBAB = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 
 @dataclass
@@ -34,10 +39,13 @@ def parse_topic(path: Path) -> Topic:
             raise ValueError(f"{path}: bad frontmatter line: {line!r}")
         key, _, value = line.partition(":")
         fields[key.strip()] = value.strip()
+    name = fields["name"]
+    if not KEBAB.fullmatch(name):
+        raise ValueError(f"{path}: topic name {name!r} is not kebab-case")
     last_run_raw = fields.get("last_run", "never")
     return Topic(
         path=path,
-        name=fields["name"],
+        name=name,
         cadence_days=int(fields["cadence_days"]),
         last_run=None if last_run_raw == "never" else date.fromisoformat(last_run_raw),
         depth=fields.get("depth", "normal"),

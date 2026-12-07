@@ -124,13 +124,20 @@ export PATH="$BASE_PATH:$PATH"
 
 UV_PY=(uv run --project "$REPO_ROOT" python3)
 
+# One date for the whole run (SOTA_WATCH_RUN_DATE if set, else today): both
+# due checks below use it, and it is passed to the agent's `watch.cli`
+# calls, so the proposal path `due` hands out, the date `mark` records and
+# the completion gate all agree when a run crosses midnight.
+RUN_DATE="${SOTA_WATCH_RUN_DATE:-$(date +%F)}"
+DUE_COUNT=(-c "import sys; from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.fromisoformat(sys.argv[1]))))" "$RUN_DATE")
+
 # Due-list snapshot BEFORE the run. The post-run gate compares against
 # due_topics() again: any topic still due afterwards was NOT processed —
 # a purely programmatic completion check (no reliance on model-printed
 # markers). "Skipped because research failed" leaves last_run untouched
 # by design, so a degraded research backend also fails the unit and
 # triggers the OnFailure notification.
-DUE_BEFORE="$("${UV_PY[@]}" -c "from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.today())))")"
+DUE_BEFORE="$("${UV_PY[@]}" "${DUE_COUNT[@]}")"
 
 # Nothing due → no model call. The due check is a plain date comparison
 # (watch/topics.py), so the agent never needs to start just to learn that
@@ -188,11 +195,6 @@ if [ ! -f "$PROFILE_DIR/settings.json" ]; then
 }
 SETTINGS
 fi
-
-# One date for the whole run, passed to the agent's `watch.cli` calls: the
-# proposal path `due` hands out and the date `mark` records stay the same
-# when a run crosses midnight.
-RUN_DATE="$(date +%F)"
 
 # Model fallback list, tried in order until one is not quota-blocked.
 # Quotas are per-model: on 2026-07-31 claude-fable-5 returned 429
@@ -274,7 +276,7 @@ fi
 # max-turns clipped — all collapse to this one observable). Compare to
 # zero, not DUE_BEFORE: a topic crossing its cadence boundary mid-run
 # would fail loud, which is the correct direction.
-DUE_AFTER="$("${UV_PY[@]}" -c "from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.today())))")"
+DUE_AFTER="$("${UV_PY[@]}" "${DUE_COUNT[@]}")"
 if [ "$DUE_AFTER" -ne 0 ]; then
   echo "run-watch: $DUE_AFTER of $DUE_BEFORE due topics still unprocessed — failing unit for OnFailure" >&2
   exit 1

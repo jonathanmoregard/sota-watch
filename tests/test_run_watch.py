@@ -10,7 +10,7 @@ import json
 import os
 import shutil
 import subprocess
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -120,22 +120,24 @@ def test_healthy_preflight_reaches_the_auth_step(repo, tmp_path, inbox, servers)
 
 
 STUB_CLAUDE = """#!/usr/bin/env bash
-# Researches one topic (medium proposal, then mark), then dies like a timeout.
+# Researches one topic (medium proposal, then mark), then ends: {end}
 printf -- '---\\ntopic: t\\ndate: x\\nseverity: medium\\n---\\n\\nFinding.\\n' \\
   > "proposals/$SOTA_WATCH_RUN_DATE-t.md"
 {mark}
-exit 124
+{end}
 """
+DIES = "exit 124"
+SUCCEEDS = """echo '{"type":"result","subtype":"success","is_error":false,"result":"done"}'"""
 
 
-def _run_with_stub(repo, tmp_path, inbox, servers, mark):
+def _run_with_stub(repo, tmp_path, inbox, servers, mark, end=DIES, cadence=30, env=None):
     """run-watch.sh with `claude -p` replaced by STUB_CLAUDE. The stub runs
     under the wrapper's fixed child PATH (BASE_PATH), which need not hold uv
     on every host, so uv is called by absolute path."""
     uv = shutil.which("uv")
     assert uv, "uv not on the test's PATH"
     stub = tmp_path / "stub-claude.sh"
-    stub.write_text(STUB_CLAUDE.replace(
+    stub.write_text(STUB_CLAUDE.replace("{end}", end).replace(
         "{mark}", f"{uv} run python3 -m watch.cli mark topics/t.md" if mark else ""))
     script = repo / "runner" / "run-watch.sh"
     text = script.read_text()
@@ -144,10 +146,12 @@ def _run_with_stub(repo, tmp_path, inbox, servers, mark):
     token = tmp_path / "token"
     token.write_text("dummy")
     _topic(repo, "never")
+    t = repo / "topics" / "t.md"
+    t.write_text(t.read_text().replace("cadence_days: 30", f"cadence_days: {cadence}"))
     return subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
                           env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
                                "SOTA_WATCH_RSI_INBOX": str(inbox),
-                               "SOTA_WATCH_MCP_SERVERS": str(servers)})
+                               "SOTA_WATCH_MCP_SERVERS": str(servers), **(env or {})})
 
 
 def test_failed_claude_run_keeps_what_it_marked(repo, tmp_path, inbox, servers):
@@ -165,3 +169,14 @@ def test_failed_run_withholds_the_topic_it_did_not_mark(repo, tmp_path, inbox, s
     assert r.returncode == 124, r.stdout + r.stderr
     assert list(inbox.iterdir()) == []
     assert "last_run: never" in (repo / "topics" / "t.md").read_text()
+
+
+def test_run_crossing_midnight_is_judged_by_its_run_date(repo, tmp_path, inbox, servers):
+    """The run's date is fixed at start (SOTA_WATCH_RUN_DATE honoured, else
+    today) and the completion gate uses it, not the clock after midnight
+    (CodeRabbit PR 5): a cadence-1 topic marked with the run date is done."""
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    r = _run_with_stub(repo, tmp_path, inbox, servers, mark=True, end=SUCCEEDS,
+                       cadence=1, env={"SOTA_WATCH_RUN_DATE": yesterday})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [p.name for p in inbox.iterdir()] == [f"{yesterday}-sota-watch-t.md"]

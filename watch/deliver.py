@@ -10,6 +10,8 @@ import re
 from datetime import date
 from pathlib import Path
 
+from watch.topics import KEBAB
+
 
 class DeliveryError(Exception):
     pass
@@ -18,7 +20,7 @@ class DeliveryError(Exception):
 def deliver_one(proposal: Path, inbox: Path | None, name: str, run_date: date) -> bool:
     """Link a medium/high proposal into the inbox. True if it is there (now or
     already); False for none/low, which stay repo-only. Raises DeliveryError."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+    if not KEBAB.fullmatch(name):
         raise DeliveryError(f"topic name {name!r} is not kebab-case")
     try:
         text = proposal.read_text(encoding="utf-8")
