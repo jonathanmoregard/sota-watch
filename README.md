@@ -128,7 +128,15 @@ runner/run-watch.sh
 ```
 
 Expected output: processes every due topic, calls research-agent (~4 min each at
-normal depth), writes proposals to `proposals/`, bumps `last_run`.
+normal depth), writes proposals to `proposals/`, bumps `last_run`. With nothing
+due it exits 0 without starting Claude.
+
+Before starting Claude it checks two host paths and fails if either is missing:
+
+| # | Env var | Default | What |
+|---|---|---|---|
+| 1 | `SOTA_WATCH_MCP_SERVERS` | `/etc/claude-code/mcp-servers.json` | Managed MCP server list; the `research-agent` entry is copied from it verbatim, so it matches the host's managed MCP allowlist |
+| 2 | `SOTA_WATCH_RSI_INBOX` | `~/.local/state/claude-proposals/rsi` | Inbox that medium/high proposals are copied to after the run |
 
 Optional roster refresh from a public Google Sheet (no credentials, no AI — plain
 HTTPS GET + CSV parse):
