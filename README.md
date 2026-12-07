@@ -136,7 +136,7 @@ Before starting Claude it checks two host paths and fails if either is missing:
 | # | Env var | Default | What |
 |---|---|---|---|
 | 1 | `SOTA_WATCH_MCP_SERVERS` | `/etc/claude-code/mcp-servers.json` | Managed MCP server list; the `research-agent` entry is copied from it verbatim, so it matches the host's managed MCP allowlist |
-| 2 | `SOTA_WATCH_RSI_INBOX` | `~/.local/state/claude-proposals/rsi` | Inbox that medium/high proposals are copied to after the run |
+| 2 | `SOTA_WATCH_RSI_INBOX` | `~/.local/state/claude-proposals/rsi` | Inbox that `watch.cli mark` links each medium/high proposal into before marking its topic |
 
 Optional roster refresh from a public Google Sheet (no credentials, no AI — plain
 HTTPS GET + CSV parse):

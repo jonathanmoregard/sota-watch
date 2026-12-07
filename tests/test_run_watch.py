@@ -120,24 +120,23 @@ def test_healthy_preflight_reaches_the_auth_step(repo, tmp_path, inbox, servers)
 
 
 STUB_CLAUDE = """#!/usr/bin/env bash
-# Researches one topic (medium proposal + mark), then dies like a timeout.
-printf -- '---\\ntopic: t\\ndate: 2026-12-07\\nseverity: medium\\n---\\n\\nFinding.\\n' \\
-  > proposals/2026-12-07-t.md
-{uv} run python3 -m watch.cli mark topics/t.md
+# Researches one topic (medium proposal, then mark), then dies like a timeout.
+printf -- '---\\ntopic: t\\ndate: x\\nseverity: medium\\n---\\n\\nFinding.\\n' \\
+  > "proposals/$SOTA_WATCH_RUN_DATE-t.md"
+{mark}
 exit 124
 """
 
 
-def test_failed_claude_run_still_delivers_what_it_wrote(repo, tmp_path, inbox, servers):
-    """A run that dies after researching a topic has already marked it, so the
-    next run will not redo it and its delivery window starts later: anything
-    not delivered now is never delivered. The unit must still fail."""
-    stub = tmp_path / "stub-claude.sh"
-    # The stub runs under the wrapper's fixed child PATH (BASE_PATH), which
-    # need not hold uv on every host: call uv by absolute path.
+def _run_with_stub(repo, tmp_path, inbox, servers, mark):
+    """run-watch.sh with `claude -p` replaced by STUB_CLAUDE. The stub runs
+    under the wrapper's fixed child PATH (BASE_PATH), which need not hold uv
+    on every host, so uv is called by absolute path."""
     uv = shutil.which("uv")
     assert uv, "uv not on the test's PATH"
-    stub.write_text(STUB_CLAUDE.replace("{uv}", uv))
+    stub = tmp_path / "stub-claude.sh"
+    stub.write_text(STUB_CLAUDE.replace(
+        "{mark}", f"{uv} run python3 -m watch.cli mark topics/t.md" if mark else ""))
     script = repo / "runner" / "run-watch.sh"
     text = script.read_text()
     assert text.count("\n    claude -p ") == 1, "claude invocation line changed shape"
@@ -145,36 +144,24 @@ def test_failed_claude_run_still_delivers_what_it_wrote(repo, tmp_path, inbox, s
     token = tmp_path / "token"
     token.write_text("dummy")
     _topic(repo, "never")
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
+                               "SOTA_WATCH_RSI_INBOX": str(inbox),
+                               "SOTA_WATCH_MCP_SERVERS": str(servers)})
 
-    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
-                            "SOTA_WATCH_RSI_INBOX": str(inbox),
-                            "SOTA_WATCH_MCP_SERVERS": str(servers)})
 
+def test_failed_claude_run_keeps_what_it_marked(repo, tmp_path, inbox, servers):
+    """A topic marked before claude died is already in the inbox: delivery is
+    part of the mark, inside the agent's run. The unit still fails."""
+    r = _run_with_stub(repo, tmp_path, inbox, servers, mark=True)
     assert r.returncode == 124, r.stdout + r.stderr
-    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-t.md"]
+    assert [p.name for p in inbox.iterdir()] == [f"{date.today()}-sota-watch-t.md"]
 
 
 def test_failed_run_withholds_the_topic_it_did_not_mark(repo, tmp_path, inbox, servers):
-    """The in-flight topic (proposal written, mark never ran) is not delivered,
-    even when a completion record for it is left over from an earlier run:
-    the wrapper empties the record before claude starts."""
-    stub = tmp_path / "stub-claude.sh"
-    stub.write_text(STUB_CLAUDE.replace("{uv} run python3 -m watch.cli mark topics/t.md\n", ""))
-    script = repo / "runner" / "run-watch.sh"
-    text = script.read_text()
-    assert text.count("\n    claude -p ") == 1, "claude invocation line changed shape"
-    script.write_text(text.replace("\n    claude -p ", f"\n    bash {stub} -p ", 1))
-    token = tmp_path / "token"
-    token.write_text("dummy")
-    _topic(repo, "never")
-    (repo / ".run-marks").write_text("t\n")  # stale: from an earlier run
-
-    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
-                            "SOTA_WATCH_RSI_INBOX": str(inbox),
-                            "SOTA_WATCH_MCP_SERVERS": str(servers)})
-
+    """The in-flight topic (proposal written, mark never ran) is not delivered
+    and stays due, so the next run redoes and delivers it."""
+    r = _run_with_stub(repo, tmp_path, inbox, servers, mark=False)
     assert r.returncode == 124, r.stdout + r.stderr
     assert list(inbox.iterdir()) == []
-    assert "not marked in this run" in r.stdout
+    assert "last_run: never" in (repo / "topics" / "t.md").read_text()

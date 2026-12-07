@@ -48,12 +48,6 @@ def parse_topic(path: Path) -> Topic:
 
 TEMPLATE_NAME = "template.md"
 
-# Completion record for the current run, relative to the repo root: one
-# topic name per line, appended by `watch.cli mark` after a successful
-# mark_run, emptied by runner/run-watch.sh before the run, read by
-# watch/deliver.py. Gitignored local state, like topics/ and proposals/.
-RUN_MARKS = ".run-marks"
-
 
 def due_topics(topics_dir: Path, today: date) -> list[Topic]:
     """Enabled topics past their cadence, never-run first, then most-overdue first.

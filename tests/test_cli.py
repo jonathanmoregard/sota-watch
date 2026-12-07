@@ -14,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from watch import cli
-from watch.topics import RUN_MARKS
 
 TOPIC = """---
 name: sample-topic
@@ -40,14 +39,17 @@ def repo(tmp_path, monkeypatch):
     (tmp_path / "topics").mkdir()
     (tmp_path / "topics" / "sample-topic.md").write_text(TOPIC)
     (tmp_path / "topics" / "template.md").write_text(TOPIC)
+    (tmp_path / "proposals").mkdir()
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SOTA_WATCH_RUN_DATE", raising=False)
     return tmp_path
 
 
 def test_due_prints_json(repo, capsys):
     assert cli.main(["due"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out == [{"path": "topics/sample-topic.md", "name": "sample-topic", "depth": "normal"}]
+    assert out == [{"path": "topics/sample-topic.md", "name": "sample-topic", "depth": "normal",
+                    "proposal": f"proposals/{date.today().isoformat()}-sample-topic.md"}]
 
 
 def test_prompt_renders(repo, capsys):
@@ -56,6 +58,8 @@ def test_prompt_renders(repo, capsys):
 
 
 def test_mark_updates_last_run(repo):
+    (repo / "proposals" / f"{date.today().isoformat()}-sample-topic.md").write_text(
+        "---\ntopic: sample-topic\ndate: x\nseverity: none\n---\nNothing new.\n")
     assert cli.main(["mark", "topics/sample-topic.md"]) == 0
     text = (repo / "topics" / "sample-topic.md").read_text()
     assert f"last_run: {date.today().isoformat()}" in text
@@ -103,18 +107,3 @@ def test_module_entrypoint(repo):
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)[0]["name"] == "sample-topic"
-
-
-def test_mark_records_the_topic_name_as_completed(repo):
-    """The completion record delivery reads: the topic's frontmatter name,
-    which is what proposals carry, even when the file stem differs."""
-    (repo / "topics" / "watch-a.md").write_text(TOPIC.replace("sample-topic", "model-landscape"))
-    assert cli.main(["mark", "topics/watch-a.md"]) == 0
-    assert (repo / RUN_MARKS).read_text() == "model-landscape\n"
-
-
-def test_failed_mark_records_nothing(repo):
-    (repo / "topics" / "odd.md").write_text(TOPIC.replace("last_run: never", "last_run:  never"))
-    with pytest.raises(ValueError):
-        cli.main(["mark", "topics/odd.md"])
-    assert not (repo / RUN_MARKS).exists()

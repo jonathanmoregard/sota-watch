@@ -1,192 +1,216 @@
-"""watch.deliver: copy this run's completed medium/high proposals into the RSI inbox.
+"""Delivery happens inside `watch.cli mark`, before the topic is marked.
 
-The inbox moved out of ~/.claude when that tree became a read-only
-projection (2026-10-29). Delivery treated a missing inbox as "skip, exit 0",
-so every medium/high finding after that date was researched, written and
-silently never surfaced (67 skipped deliveries in run.log). A missing inbox
-is a broken install, not an optional feature: it must fail the unit.
+There is no post-run delivery pass and no completion record: `mark` reads
+the topic's proposal, links a medium/high one into the RSI inbox, and only
+then advances last_run. A topic is marked if and only if its finding is
+already in the inbox, so nothing between "finished" and "delivered" can be
+lost, overwritten or borrowed by another run.
 """
+import json
 import os
-import time
-from datetime import date, timedelta
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
 
-from watch import deliver
-from watch.topics import RUN_MARKS
+import pytest
+
+from watch import cli
+from watch.deliver import DeliveryError, deliver_one
+
+ROOT = Path(__file__).resolve().parent.parent
+RUN_DATE = date(2026, 12, 7)
 
 PROPOSAL = """---
-topic: model-landscape
+topic: {topic}
 date: 2026-12-07
 severity: {sev}
 ---
 
 # Finding
-Body text.
+{body}
+"""
+
+TOPIC = """---
+name: {name}
+cadence_days: 30
+last_run: never
+depth: normal
+enabled: true
+---
+
+## Research prompt
+Ask about things.
 """
 
 
-def _proposal(repo, name, sev, mtime=None):
-    p = repo / "proposals" / name
-    p.write_text(PROPOSAL.format(sev=sev))
-    if mtime is not None:
-        os.utime(p, (mtime, mtime))
+def _write_proposal(repo, name, sev, body="Body text.", topic=None):
+    p = repo / "proposals" / f"{RUN_DATE}-{name}.md"
+    p.write_text(PROPOSAL.format(topic=topic or name, sev=sev, body=body))
     return p
 
 
-def _setup(tmp_path):
-    repo = tmp_path / "repo"
-    (repo / "proposals").mkdir(parents=True)
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    r = tmp_path / "repo"
+    (r / "proposals").mkdir(parents=True)
+    (r / "topics").mkdir()
+    (r / "topics" / "model-landscape.md").write_text(TOPIC.format(name="model-landscape"))
     inbox = tmp_path / "inbox"
     inbox.mkdir()
-    return repo, inbox
+    monkeypatch.chdir(r)
+    monkeypatch.setenv("SOTA_WATCH_RSI_INBOX", str(inbox))
+    monkeypatch.setenv("SOTA_WATCH_RUN_DATE", RUN_DATE.isoformat())
+    return r
 
 
-def test_medium_proposal_from_this_run_is_delivered(tmp_path):
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _marked(repo, "model-landscape")
-    _proposal(repo, "2026-12-07-model-landscape.md", "medium")
-
-    assert deliver.deliver(repo, inbox, start) == 0
-
-    out = inbox / "2026-12-07-sota-watch-model-landscape.md"
-    text = out.read_text()
-    assert text.startswith("---\nstatus: pending\ncategory: automation\n"
-                           "date: 2026-12-07\nsource: sota-watch\n---\n")
-    assert "Body text." in text
+def _inbox(repo):
+    return repo.parent / "inbox"
 
 
-def test_low_and_older_proposals_stay_repo_only(tmp_path):
-    repo, inbox = _setup(tmp_path)
-    start = time.time()
-    _proposal(repo, "a.md", "low", mtime=start + 5)
-    _proposal(repo, "b.md", "high", mtime=start - 3600)
-
-    assert deliver.deliver(repo, inbox, start) == 0
-    assert list(inbox.iterdir()) == []
+def _last_run(repo, name="model-landscape"):
+    text = (repo / "topics" / f"{name}.md").read_text()
+    return next(l for l in text.splitlines() if l.startswith("last_run:"))
 
 
-def test_missing_inbox_fails(tmp_path, capsys):
-    repo, inbox = _setup(tmp_path)
-    inbox.rmdir()
+# --- deliver_one -----------------------------------------------------------
 
-    assert deliver.deliver(repo, inbox, time.time()) != 0
-    assert "missing" in capsys.readouterr().out
-
-
-def test_topic_path_traversal_is_refused(tmp_path):
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    p = repo / "proposals" / "evil.md"
-    p.write_text(PROPOSAL.format(sev="high").replace(
-        "topic: model-landscape", "topic: ../../skills/evil"))
-
-    assert deliver.deliver(repo, inbox, start) != 0
-    assert list(inbox.iterdir()) == []
-    assert not (tmp_path / "skills").exists()
+def test_medium_proposal_is_linked_into_the_inbox(repo):
+    p = _write_proposal(repo, "model-landscape", "medium")
+    assert deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE) is True
+    out = _inbox(repo) / "2026-12-07-sota-watch-model-landscape.md"
+    assert out.read_text().startswith(
+        "---\nstatus: pending\ncategory: automation\ndate: 2026-12-07\nsource: sota-watch\n---\n")
+    assert "Body text." in out.read_text()
 
 
-def _topic(repo, name, last_run, cadence=30, stem=None):
-    (repo / "topics").mkdir(exist_ok=True)
-    p = repo / "topics" / f"{stem or name}.md"
-    p.write_text(f"---\nname: {name}\ncadence_days: {cadence}\nlast_run: {last_run}\n---\n")
-    return p
+def test_low_proposal_stays_repo_only(repo):
+    p = _write_proposal(repo, "model-landscape", "low")
+    assert deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE) is False
+    assert list(_inbox(repo).iterdir()) == []
 
 
-def _marked(repo, *names):
-    """What `watch.cli mark` records for each topic it marks in this run."""
-    (repo / RUN_MARKS).write_text("".join(f"{n}\n" for n in names))
+@pytest.mark.parametrize("text", ["no frontmatter\n", PROPOSAL.format(topic="x", sev="urgent", body="b")])
+def test_malformed_proposal_is_refused(repo, text):
+    p = repo / "proposals" / "2026-12-07-model-landscape.md"
+    p.write_text(text)
+    with pytest.raises(DeliveryError):
+        deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE)
 
 
-def test_proposal_of_a_topic_not_marked_this_run_is_not_delivered(tmp_path, capsys):
-    """The run died between writing the proposal and marking its topic. The
-    run that redoes the topic delivers its own copy; this one is withheld,
-    and reported, so a lost finding is never silent."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _topic(repo, "model-landscape", "never")
-    _marked(repo)
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
-
-    assert deliver.deliver(repo, inbox, start) != 0
-    assert list(inbox.iterdir()) == []
-    assert "not marked in this run" in capsys.readouterr().out
+def test_missing_proposal_is_refused(repo):
+    with pytest.raises(DeliveryError, match="missing"):
+        deliver_one(repo / "proposals" / "nope.md", _inbox(repo), "model-landscape", RUN_DATE)
 
 
-def test_proposal_naming_no_marked_topic_is_not_delivered(tmp_path, capsys):
-    """A syntactically valid topic name that matches no topic marked in this
-    run (CodeRabbit PR 5): being absent from the due set proves nothing."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _marked(repo, "other-topic")
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
-
-    assert deliver.deliver(repo, inbox, start) != 0
-    assert list(inbox.iterdir()) == []
-    assert "not marked in this run" in capsys.readouterr().out
+def test_missing_inbox_is_refused(repo):
+    p = _write_proposal(repo, "model-landscape", "high")
+    with pytest.raises(DeliveryError, match="inbox"):
+        deliver_one(p, repo / "no-inbox", "model-landscape", RUN_DATE)
 
 
-def test_topic_marked_this_run_but_due_again_is_delivered(tmp_path):
-    """Marked before midnight, delivered after: a cadence-1 topic is due again
-    by date, but it was completed in this run (CodeRabbit PR 5)."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    yesterday = (date.today() - timedelta(days=1)).isoformat()
-    _topic(repo, "model-landscape", yesterday, cadence=1)
-    _marked(repo, "model-landscape")
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
-
-    assert deliver.deliver(repo, inbox, start) == 0
-    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
+def test_existing_destination_counts_as_delivered_and_is_not_rewritten(repo):
+    """The intake gate annotates inbox files in place: never overwrite."""
+    dst = _inbox(repo) / "2026-12-07-sota-watch-model-landscape.md"
+    dst.write_text("annotated by the gate\n")
+    p = _write_proposal(repo, "model-landscape", "high")
+    assert deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE) is True
+    assert dst.read_text() == "annotated by the gate\n"
 
 
-def test_malformed_topic_edited_mid_run_does_not_block_delivery(tmp_path):
-    """One topic file made unparseable during the run must not abort delivery
-    of every completed finding (CodeRabbit PR 5, round 2)."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _topic(repo, "model-landscape", "2026-12-07")
-    (repo / "topics" / "broken.md").write_text("no frontmatter at all\n")
-    _marked(repo, "model-landscape")
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
-
-    assert deliver.deliver(repo, inbox, start) == 0
-    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
+def test_no_temp_files_are_left_in_the_inbox(repo):
+    p = _write_proposal(repo, "model-landscape", "high")
+    deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE)
+    deliver_one(p, _inbox(repo), "model-landscape", RUN_DATE)  # destination exists path
+    assert [f.name for f in _inbox(repo).iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
 
 
-def test_topic_modified_but_not_marked_is_not_delivered(tmp_path):
-    """Editing a topic file during the run is not a mark (CodeRabbit PR 5,
-    round 3): only a completed `watch.cli mark` records completion."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    (repo / "topics").mkdir()
-    (repo / "topics" / "model-landscape.md").write_text("edited, no frontmatter\n")
-    _marked(repo)
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+# --- mark: deliver, then mark ----------------------------------------------
 
-    assert deliver.deliver(repo, inbox, start) != 0
-    assert list(inbox.iterdir()) == []
+def test_mark_delivers_then_marks(repo):
+    _write_proposal(repo, "model-landscape", "high")
+    assert cli.main(["mark", "topics/model-landscape.md"]) == 0
+    assert (_inbox(repo) / "2026-12-07-sota-watch-model-landscape.md").exists()
+    assert _last_run(repo) == "last_run: 2026-12-07"
 
 
-def test_marked_topic_whose_file_stem_differs_is_delivered(tmp_path):
-    """Identity is the topic's frontmatter name, which proposals carry, not
-    the file stem (CodeRabbit PR 5, round 3)."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _topic(repo, "model-landscape", "2026-12-07", stem="watch-a")
-    _marked(repo, "model-landscape")
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
-
-    assert deliver.deliver(repo, inbox, start) == 0
-    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
+def test_mark_without_proposal_fails_and_leaves_the_topic_due(repo):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["mark", "topics/model-landscape.md"])
+    assert e.value.code != 0
+    assert _last_run(repo) == "last_run: never"
 
 
-def test_delivery_does_not_read_topic_files(tmp_path):
-    """A topic file that vanishes mid-run cannot abort delivery: delivery reads
-    only the marks record (CodeRabbit PR 5, round 3). No topics/ at all here."""
-    repo, inbox = _setup(tmp_path)
-    start = time.time() - 1
-    _marked(repo, "model-landscape")
-    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+def test_destination_comes_from_the_topic_file_not_the_proposal(repo):
+    """Model-authored frontmatter cannot steer where the inbox copy goes."""
+    _write_proposal(repo, "model-landscape", "high", topic="../../skills/evil")
+    assert cli.main(["mark", "topics/model-landscape.md"]) == 0
+    assert [f.name for f in _inbox(repo).iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
 
-    assert deliver.deliver(repo, inbox, start) == 0
-    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
+
+def test_mark_uses_the_run_date_across_midnight(repo, monkeypatch):
+    """The run started on 2026-12-07; marking after midnight still finds that
+    run's proposal and records that run's date."""
+    _write_proposal(repo, "model-landscape", "high")
+    monkeypatch.setattr(cli, "date", type("D", (), {
+        "today": staticmethod(lambda: date(2026, 12, 8)),
+        "fromisoformat": staticmethod(date.fromisoformat)}))
+    assert cli.main(["mark", "topics/model-landscape.md"]) == 0
+    assert _last_run(repo) == "last_run: 2026-12-07"
+
+
+def test_due_hands_out_the_proposal_path(repo, capsys):
+    assert cli.main(["due"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out[0]["proposal"] == "proposals/2026-12-07-model-landscape.md"
+
+
+# --- round-4 findings (CodeRabbit PR 5), now impossible ---------------------
+
+def test_failed_delivery_leaves_the_topic_unmarked(repo):
+    """Round 4, cli.py:57: last_run used to advance before the completion
+    record was written. Now a failed delivery means no mark at all."""
+    _write_proposal(repo, "model-landscape", "high")
+    _inbox(repo).rmdir()
+    _inbox(repo).write_text("not a directory\n")
+    with pytest.raises(SystemExit):
+        cli.main(["mark", "topics/model-landscape.md"])
+    assert _last_run(repo) == "last_run: never"
+
+
+def test_topic_names_with_spaces_are_refused(repo):
+    """Round 4, deliver.py:38: a name like `foo bar` split into two marks.
+    There are no marks to split now, and a non-kebab name is refused."""
+    (repo / "topics" / "foo.md").write_text(TOPIC.format(name="foo bar"))
+    (repo / "proposals" / "2026-12-07-foo bar.md").write_text(
+        PROPOSAL.format(topic="foo", sev="high", body="b"))
+    with pytest.raises(SystemExit):
+        cli.main(["mark", "topics/foo.md"])
+    assert list(_inbox(repo).iterdir()) == []
+
+
+def test_rewrite_after_the_mark_is_not_published(repo):
+    """Round 4 body: a proposal rewritten after its mark was delivered in the
+    rewritten form. The inbox copy is taken at mark time."""
+    p = _write_proposal(repo, "model-landscape", "high", body="Researched version.")
+    assert cli.main(["mark", "topics/model-landscape.md"]) == 0
+    p.write_text(PROPOSAL.format(topic="model-landscape", sev="high", body="Rewritten later."))
+    text = (_inbox(repo) / "2026-12-07-sota-watch-model-landscape.md").read_text()
+    assert "Researched version." in text and "Rewritten later." not in text
+
+
+def test_marks_from_another_run_cannot_affect_delivery(repo):
+    """Round 4, run-watch.sh:198: overlapping runs erased each other's
+    completion record. There is no shared record: a second process marking
+    a different topic leaves this topic's delivered finding in place."""
+    (repo / "topics" / "other.md").write_text(TOPIC.format(name="other"))
+    _write_proposal(repo, "model-landscape", "high")
+    _write_proposal(repo, "other", "high")
+    assert cli.main(["mark", "topics/model-landscape.md"]) == 0
+    r = subprocess.run([sys.executable, "-m", "watch.cli", "mark", "topics/other.md"],
+                       cwd=repo, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert r.returncode == 0, r.stderr
+    assert sorted(f.name for f in _inbox(repo).iterdir()) == [
+        "2026-12-07-sota-watch-model-landscape.md", "2026-12-07-sota-watch-other.md"]
+    assert not (repo / ".run-marks").exists()

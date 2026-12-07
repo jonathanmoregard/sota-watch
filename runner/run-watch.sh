@@ -56,16 +56,18 @@
 #   Auto-denies anything not in the explicit allow list. Never use
 #   bypassPermissions — it propagates to subagents and cannot be cancelled.
 #
-# RSI inbox delivery is NOT done by the agent:
-#   The agent under dontAsk cannot write outside the repo (--add-dir on
-#   the inbox was tried 2026-07-28 and Claude Code still denied the
-#   Write). Instead the agent only writes its normal proposals/ files,
-#   and the post-run section of THIS wrapper (plain bash, no permission
-#   sandbox) derives inbox copies from the medium/high proposals written
-#   during the run (watch/deliver.py). The inbox is the proposals spine's
-#   rsi/ bucket (SOTA_WATCH_RSI_INBOX, default
-#   ~/.local/state/claude-proposals/rsi); a missing inbox fails the run
-#   before claude starts.
+# RSI inbox delivery happens in `watch.cli mark`, never in the agent's
+# own file tools:
+#   The agent's Edit/Write rules cannot reach the inbox (--add-dir on it was
+#   tried 2026-07-28 and still denied), but the allowlisted `watch.cli mark`
+#   runs as a plain process. It links the topic's medium/high proposal into
+#   the inbox and only then marks the topic (watch/deliver.py), so a topic
+#   is marked if and only if its finding is delivered; a failed delivery
+#   leaves it due. Measured 2026-12-07: under these flags and settings the
+#   agent's Bash child can create and hard-link files in the inbox. The
+#   inbox is the proposals spine's rsi/ bucket (SOTA_WATCH_RSI_INBOX,
+#   default ~/.local/state/claude-proposals/rsi); a missing inbox fails the
+#   run before claude starts.
 #
 # No --bare:
 #   --bare requires ANTHROPIC_API_KEY and skips OAuth/keychain entirely.
@@ -187,15 +189,10 @@ if [ ! -f "$PROFILE_DIR/settings.json" ]; then
 SETTINGS
 fi
 
-# Epoch stamp: the RSI derivation below only considers proposal files
-# modified at/after this instant (i.e. written by THIS run). Sub-second:
-# whole seconds would count a file written earlier in the same second.
-RUN_START_EPOCH="$(date +%s.%N)"
-
-# Completion record for THIS run (watch/topics.py RUN_MARKS): `watch.cli
-# mark` appends each topic it marks; delivery sends only those topics'
-# proposals. Emptied here so nothing from an earlier run counts.
-: > "$REPO_ROOT/.run-marks"
+# One date for the whole run, passed to the agent's `watch.cli` calls: the
+# proposal path `due` hands out and the date `mark` records stay the same
+# when a run crosses midnight.
+RUN_DATE="$(date +%F)"
 
 # Model fallback list, tried in order until one is not quota-blocked.
 # Quotas are per-model: on 2026-07-31 claude-fable-5 returned 429
@@ -232,6 +229,8 @@ for i in "${!MODELS[@]}"; do
     CLAUDE_CODE_DISABLE_CLAUDE_MDS="1" \
     CLAUDE_CODE_DISABLE_AUTO_MEMORY="1" \
     CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1" \
+    SOTA_WATCH_RSI_INBOX="$RSI_INBOX" \
+    SOTA_WATCH_RUN_DATE="$RUN_DATE" \
     CLAUDE_TOKEN_FILE="$CLAUDE_TOKEN_FILE" \
     bash -c 'CLAUDE_CODE_OAUTH_TOKEN="$(< "$CLAUDE_TOKEN_FILE")"; export CLAUDE_CODE_OAUTH_TOKEN; unset CLAUDE_TOKEN_FILE; exec "$@"' _ \
     timeout 7200 \
@@ -261,30 +260,12 @@ for i in "${!MODELS[@]}"; do
   fi
 done
 
-# RSI inbox delivery — derived by this trusted wrapper, not the agent.
-# The sandboxed agent cannot write outside the repo, so watch/deliver.py
-# (run here, outside the permission sandbox) copies every medium/high
-# proposal written during this run into $RSI_INBOX (checked in the
-# preflight above). It fails on a missing inbox or any medium/high
-# proposal it cannot deliver; see that module for the rules.
-#
-# Runs BEFORE the claude result is judged: a run that dies mid-way (timeout,
-# usage limit, crash) has already marked the topics it finished, so the next
-# run neither redoes them nor looks at proposals older than its own start.
-# Whatever this run wrote is delivered now or never.
-DELIVER_RC=0
-"${UV_PY[@]}" -m watch.deliver "$REPO_ROOT" "$RSI_INBOX" "$RUN_START_EPOCH" || DELIVER_RC=$?
-
 if [ "$rc" -ne 0 ]; then
   echo "run-watch: claude exited rc=$rc (model=$MODEL, class=$CLASS)" >&2
   exit "$rc"
 fi
 if [ "$CLASS" != "ok" ]; then
   echo "run-watch: claude result classified '$CLASS' (model=$MODEL) — failing unit for OnFailure" >&2
-  exit 1
-fi
-if [ "$DELIVER_RC" -ne 0 ]; then
-  echo "run-watch: RSI delivery failed — failing unit for OnFailure" >&2
   exit 1
 fi
 
