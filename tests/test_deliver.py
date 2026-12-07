@@ -133,3 +133,17 @@ def test_topic_marked_this_run_but_due_again_is_delivered(tmp_path):
 
     assert deliver.deliver(repo, inbox, start) == 0
     assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]
+
+
+def test_malformed_topic_edited_mid_run_does_not_block_delivery(tmp_path):
+    """One topic file made unparseable during the run must not abort delivery
+    of every completed finding (CodeRabbit PR 5, round 2)."""
+    repo, inbox = _setup(tmp_path)
+    start = time.time() - 1
+    _topic(repo, "model-landscape", "2026-12-07", mtime=start + 1)
+    broken = repo / "topics" / "broken.md"
+    broken.write_text("no frontmatter at all\n")
+    _proposal(repo, "2026-12-07-model-landscape.md", "high")
+
+    assert deliver.deliver(repo, inbox, start) == 0
+    assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-model-landscape.md"]

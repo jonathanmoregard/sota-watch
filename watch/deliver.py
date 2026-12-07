@@ -17,7 +17,7 @@ import re
 import sys
 from pathlib import Path
 
-from watch.topics import TEMPLATE_NAME, parse_topic
+from watch.topics import TEMPLATE_NAME
 
 
 def deliver(repo: Path, inbox: Path, start: float) -> int:
@@ -28,20 +28,18 @@ def deliver(repo: Path, inbox: Path, start: float) -> int:
     if not inbox.is_dir():
         print(f"run-watch: RSI inbox {inbox} missing — cannot deliver")
         return 1
-    # Completion record: a topic was finished in THIS run iff its topic file
-    # was modified since the run started. `watch.cli mark` is the only writer
-    # the agent can reach (its Edit rule covers ./proposals/*.md only), so the
-    # mtime records the mark itself. Cadence ("still due") is no substitute:
+    # Completion record: topic <name> was finished in THIS run iff
+    # topics/<name>.md (watch.cli's path contract; matched by stem, never
+    # parsed, so one malformed topic cannot abort the batch) was modified
+    # since the run started; `watch.cli mark` is the agent's only writer
+    # there. Cadence ("still due") is no substitute:
     # a topic marked before midnight can be due again at delivery, and a
     # name outside the due set proves nothing about this run. A medium/high
     # proposal whose topic was not marked in this run is not delivered (the
     # run died before marking it, or the name matches no finished topic); it
     # counts as undelivered, so the loss is loud, never silent.
-    marked = {
-        parse_topic(t).name
-        for t in sorted((repo / "topics").glob("*.md"))
-        if t.name != TEMPLATE_NAME and t.stat().st_mtime >= start
-    }
+    marked = {t.stem for t in (repo / "topics").glob("*.md")
+              if t.name != TEMPLATE_NAME and t.stat().st_mtime >= start}
     # A medium/high finding that is researched and written but never
     # reaches the inbox is exactly the silent-drop this project exists to
     # kill. So: any medium/high proposal from THIS run that fails to

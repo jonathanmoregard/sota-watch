@@ -153,3 +153,27 @@ def test_failed_claude_run_still_delivers_what_it_wrote(repo, tmp_path, inbox, s
 
     assert r.returncode == 124, r.stdout + r.stderr
     assert [p.name for p in inbox.iterdir()] == ["2026-12-07-sota-watch-t.md"]
+
+
+def test_failed_run_withholds_the_topic_it_did_not_mark(repo, tmp_path, inbox, servers):
+    """The in-flight topic (proposal written, mark never ran) is not delivered,
+    even when its topic file was written moments before the run began: the
+    completion record compares mtimes against a sub-second run start."""
+    stub = tmp_path / "stub-claude.sh"
+    stub.write_text(STUB_CLAUDE.replace("{uv} run python3 -m watch.cli mark topics/t.md\n", ""))
+    script = repo / "runner" / "run-watch.sh"
+    text = script.read_text()
+    assert text.count("\n    claude -p ") == 1, "claude invocation line changed shape"
+    script.write_text(text.replace("\n    claude -p ", f"\n    bash {stub} -p ", 1))
+    token = tmp_path / "token"
+    token.write_text("dummy")
+    _topic(repo, "never")
+
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "CLAUDE_TOKEN_FILE": str(token),
+                            "SOTA_WATCH_RSI_INBOX": str(inbox),
+                            "SOTA_WATCH_MCP_SERVERS": str(servers)})
+
+    assert r.returncode == 124, r.stdout + r.stderr
+    assert list(inbox.iterdir()) == []
+    assert "not marked in this run" in r.stdout

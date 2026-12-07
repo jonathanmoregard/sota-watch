@@ -187,9 +187,10 @@ if [ ! -f "$PROFILE_DIR/settings.json" ]; then
 SETTINGS
 fi
 
-# Epoch stamp: the RSI derivation below only considers proposal files
-# modified at/after this instant (i.e. written by THIS run).
-RUN_START_EPOCH="$(date +%s)"
+# Epoch stamp: the RSI derivation below only considers proposal files, and
+# topic marks, at/after this instant (i.e. written by THIS run). Sub-second:
+# whole seconds would count a file written earlier in the same second.
+RUN_START_EPOCH="$(date +%s.%N)"
 
 # Model fallback list, tried in order until one is not quota-blocked.
 # Quotas are per-model: on 2026-07-31 claude-fable-5 returned 429
