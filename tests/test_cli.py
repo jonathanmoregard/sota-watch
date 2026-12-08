@@ -39,14 +39,17 @@ def repo(tmp_path, monkeypatch):
     (tmp_path / "topics").mkdir()
     (tmp_path / "topics" / "sample-topic.md").write_text(TOPIC)
     (tmp_path / "topics" / "template.md").write_text(TOPIC)
+    (tmp_path / "proposals").mkdir()
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SOTA_WATCH_RUN_DATE", raising=False)
     return tmp_path
 
 
 def test_due_prints_json(repo, capsys):
     assert cli.main(["due"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out == [{"path": "topics/sample-topic.md", "name": "sample-topic", "depth": "normal"}]
+    assert out == [{"path": "topics/sample-topic.md", "name": "sample-topic", "depth": "normal",
+                    "proposal": f"proposals/{date.today().isoformat()}-sample-topic.md"}]
 
 
 def test_prompt_renders(repo, capsys):
@@ -55,6 +58,8 @@ def test_prompt_renders(repo, capsys):
 
 
 def test_mark_updates_last_run(repo):
+    (repo / "proposals" / f"{date.today().isoformat()}-sample-topic.md").write_text(
+        "---\ntopic: sample-topic\ndate: x\nseverity: none\n---\nNothing new.\n")
     assert cli.main(["mark", "topics/sample-topic.md"]) == 0
     text = (repo / "topics" / "sample-topic.md").read_text()
     assert f"last_run: {date.today().isoformat()}" in text

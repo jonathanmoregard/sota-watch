@@ -38,8 +38,14 @@
 # --mcp-config inline JSON:
 #   Provides the research-agent stdio server definition. Needed because
 #   --strict-mcp-config (below) suppresses ~/.claude.json MCP inheritance.
-#   The 'research-agent-mcp' binary is NixOS-managed and reads all API
-#   secrets from agenix at launch — no env vars needed here.
+#   The entry is copied verbatim from the host's managed MCP server list
+#   (SOTA_WATCH_MCP_SERVERS, default /etc/claude-code/mcp-servers.json) by
+#   watch/mcp.py, never written here. Since 2026-11-23 the host enforces a
+#   managed allowlist (allowManagedMcpServersOnly) matching each stdio
+#   server by exact argv; the former hand-written bare `research-agent-mcp`
+#   (PATH lookup) did not match the allowed absolute store path, so every
+#   run got "MCP server blocked by enterprise policy: research-agent" and
+#   no research tool. The binary reads its API secrets from agenix.
 #
 # --strict-mcp-config:
 #   Only the server in --mcp-config loads; all user/project MCP inheritance
@@ -50,13 +56,18 @@
 #   Auto-denies anything not in the explicit allow list. Never use
 #   bypassPermissions — it propagates to subagents and cannot be cancelled.
 #
-# RSI inbox delivery is NOT done by the agent:
-#   The agent under dontAsk cannot write outside the repo (--add-dir on
-#   the inbox was tried 2026-07-28 and Claude Code still denied the
-#   Write). Instead the agent only writes its normal proposals/ files,
-#   and the post-run section of THIS wrapper (plain bash, no permission
-#   sandbox) derives inbox copies from the medium/high proposals written
-#   during the run. See the delivery block after the claude invocation.
+# RSI inbox delivery happens in `watch.cli mark`, never in the agent's
+# own file tools:
+#   The agent's Edit/Write rules cannot reach the inbox (--add-dir on it was
+#   tried 2026-07-28 and still denied), but the allowlisted `watch.cli mark`
+#   runs as a plain process. It links the topic's medium/high proposal into
+#   the inbox and only then marks the topic (watch/deliver.py), so a topic
+#   is marked if and only if its finding is delivered; a failed delivery
+#   leaves it due. Measured 2026-12-07: under these flags and settings the
+#   agent's Bash child can create and hard-link files in the inbox. The
+#   inbox is the proposals spine's rsi/ bucket (SOTA_WATCH_RSI_INBOX,
+#   default ~/.local/state/claude-proposals/rsi); a missing inbox fails the
+#   run before claude starts.
 #
 # No --bare:
 #   --bare requires ANTHROPIC_API_KEY and skips OAuth/keychain entirely.
@@ -97,6 +108,69 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROFILE_DIR="$REPO_ROOT/runner/.claude-profile"
 
+REAL_HOME="$HOME"
+
+# cd into repo root BEFORE invoking claude so CLAUDE.md files in parent
+# directories are not picked up. (skill: "cd $SCRATCH is mandatory")
+cd "$REPO_ROOT"
+
+# Wrapper-context PATH (pre/post sections run OUTSIDE env -i). Under the
+# systemd user unit the inherited PATH is narrow; the due-list checks and
+# RSI derivation below need uv. The per-user Nix profile is derived from the
+# invoking user rather than hardcoded, so this runs as anyone.
+RUN_USER="$(id -un)"
+BASE_PATH="/etc/profiles/per-user/$RUN_USER/bin:/run/current-system/sw/bin:/usr/bin:/bin"
+export PATH="$BASE_PATH:$PATH"
+
+UV_PY=(uv run --project "$REPO_ROOT" python3)
+
+# One date for the whole run (SOTA_WATCH_RUN_DATE if set, else today): both
+# due checks below use it, and it is passed to the agent's `watch.cli`
+# calls, so the proposal path `due` hands out, the date `mark` records and
+# the completion gate all agree when a run crosses midnight.
+RUN_DATE="${SOTA_WATCH_RUN_DATE:-$(date +%F)}"
+DUE_COUNT=(-c "import sys; from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.fromisoformat(sys.argv[1]))))" "$RUN_DATE")
+
+# Due-list snapshot BEFORE the run. The post-run gate compares against
+# due_topics() again: any topic still due afterwards was NOT processed —
+# a purely programmatic completion check (no reliance on model-printed
+# markers). "Skipped because research failed" leaves last_run untouched
+# by design, so a degraded research backend also fails the unit and
+# triggers the OnFailure notification.
+DUE_BEFORE="$("${UV_PY[@]}" "${DUE_COUNT[@]}")"
+
+# Nothing due → no model call. The due check is a plain date comparison
+# (watch/topics.py), so the agent never needs to start just to learn that
+# no topic is due. Until 2026-12 every daily run launched claude first and
+# let it run `watch.cli due`; most runs found nothing and still cost
+# ~$0.50 each. Runs before the token check: a run with nothing to do needs
+# no credentials.
+if [ "$DUE_BEFORE" -eq 0 ]; then
+  echo "run-watch: $(date -Iseconds) no topics due — not starting claude"
+  exit 0
+fi
+
+# Preflight: everything the run needs after the model finishes is checked
+# BEFORE it starts, so a broken install fails in seconds instead of after
+# research has been paid for and its findings dropped.
+#
+# RSI inbox: the proposals spine's rsi/ bucket, where the SessionStart
+# hook surfaces pending proposals. It moved from
+# ~/.claude/recursive-self-improvement/proposals when ~/.claude became a
+# read-only projection (2026-10-29); the old path vanished and delivery
+# skipped silently for five weeks. Missing inbox = fail, never skip.
+RSI_INBOX="${SOTA_WATCH_RSI_INBOX:-$REAL_HOME/.local/state/claude-proposals/rsi}"
+if [ ! -d "$RSI_INBOX" ]; then
+  echo "run-watch: RSI inbox $RSI_INBOX missing — refusing to research findings that cannot be delivered" >&2
+  exit 1
+fi
+
+# MCP config: only research-agent, copied verbatim from the host's managed
+# MCP server list (see "--mcp-config" in the header). watch/mcp.py fails
+# with the file path when the list or its research-agent entry is missing.
+MCP_SERVERS_FILE="${SOTA_WATCH_MCP_SERVERS:-/etc/claude-code/mcp-servers.json}"
+MCP_CONFIG="$("${UV_PY[@]}" -m watch.mcp "$MCP_SERVERS_FILE")" || exit 1
+
 # Create isolated profile on first run.
 mkdir -p "$PROFILE_DIR"
 
@@ -121,39 +195,6 @@ if [ ! -f "$PROFILE_DIR/settings.json" ]; then
 }
 SETTINGS
 fi
-
-# MCP config: only research-agent. --strict-mcp-config enforces this list only.
-# The 'research-agent-mcp' binary is on PATH via NixOS profile; it reads
-# all API secrets from /run/agenix/* at launch without extra env vars.
-MCP_CONFIG='{"mcpServers":{"research-agent":{"type":"stdio","command":"research-agent-mcp","args":[],"env":{}}}}'
-
-REAL_HOME="$HOME"
-
-# cd into repo root BEFORE invoking claude so CLAUDE.md files in parent
-# directories are not picked up. (skill: "cd $SCRATCH is mandatory")
-cd "$REPO_ROOT"
-
-# Wrapper-context PATH (pre/post sections run OUTSIDE env -i). Under the
-# systemd user unit the inherited PATH is narrow; the due-list checks and
-# RSI derivation below need uv. The per-user Nix profile is derived from the
-# invoking user rather than hardcoded, so this runs as anyone.
-RUN_USER="$(id -un)"
-BASE_PATH="/etc/profiles/per-user/$RUN_USER/bin:/run/current-system/sw/bin:/usr/bin:/bin"
-export PATH="$BASE_PATH:$PATH"
-
-UV_PY=(uv run --project "$REPO_ROOT" python3)
-
-# Due-list snapshot BEFORE the run. The post-run gate compares against
-# due_topics() again: any topic still due afterwards was NOT processed —
-# a purely programmatic completion check (no reliance on model-printed
-# markers). "Skipped because research failed" leaves last_run untouched
-# by design, so a degraded research backend also fails the unit and
-# triggers the OnFailure notification.
-DUE_BEFORE="$("${UV_PY[@]}" -c "from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.today())))")"
-
-# Epoch stamp: the RSI derivation below only considers proposal files
-# modified at/after this instant (i.e. written by THIS run).
-RUN_START_EPOCH="$(date +%s)"
 
 # Model fallback list, tried in order until one is not quota-blocked.
 # Quotas are per-model: on 2026-07-31 claude-fable-5 returned 429
@@ -190,6 +231,8 @@ for i in "${!MODELS[@]}"; do
     CLAUDE_CODE_DISABLE_CLAUDE_MDS="1" \
     CLAUDE_CODE_DISABLE_AUTO_MEMORY="1" \
     CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1" \
+    SOTA_WATCH_RSI_INBOX="$RSI_INBOX" \
+    SOTA_WATCH_RUN_DATE="$RUN_DATE" \
     CLAUDE_TOKEN_FILE="$CLAUDE_TOKEN_FILE" \
     bash -c 'CLAUDE_CODE_OAUTH_TOKEN="$(< "$CLAUDE_TOKEN_FILE")"; export CLAUDE_CODE_OAUTH_TOKEN; unset CLAUDE_TOKEN_FILE; exec "$@"' _ \
     timeout 7200 \
@@ -218,6 +261,7 @@ for i in "${!MODELS[@]}"; do
     echo "run-watch: $MODEL is quota-blocked and no fallback models remain" >&2
   fi
 done
+
 if [ "$rc" -ne 0 ]; then
   echo "run-watch: claude exited rc=$rc (model=$MODEL, class=$CLASS)" >&2
   exit "$rc"
@@ -227,88 +271,12 @@ if [ "$CLASS" != "ok" ]; then
   exit 1
 fi
 
-# RSI inbox delivery — derived by this trusted wrapper, not the agent.
-# The sandboxed agent cannot write outside the repo (dontAsk denies it;
-# --add-dir was tried 2026-07-28 and the Write was still denied), and a
-# model-written copy would duplicate authorship anyway. The proposal
-# file on disk is the single source of truth: every proposal file
-# touched by this run with severity medium/high gets a mechanical
-# frontmatter rewrite into the RSI proposals inbox, where the
-# SessionStart hook surfaces it. Idempotent: existing inbox files are
-# never overwritten.
-RSI_INBOX="$REAL_HOME/.claude/recursive-self-improvement/proposals"
-if ! "${UV_PY[@]}" - "$REPO_ROOT" "$RSI_INBOX" "$RUN_START_EPOCH" <<'PYEOF'
-import re, sys, pathlib
-repo, inbox, start = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), float(sys.argv[3])
-if not inbox.is_dir():
-    print(f"run-watch: RSI inbox {inbox} missing — skipping delivery")
-    sys.exit(0)
-# A medium/high finding that is researched and written but never
-# reaches the inbox is exactly the silent-drop this project exists to
-# kill. So: any medium/high proposal from THIS run that fails to
-# deliver (malformed frontmatter, non-kebab topic, unreadable bytes)
-# makes this block exit nonzero → unit fails → OnFailure notifies.
-undelivered = []
-for p in sorted((repo / "proposals").glob("*.md")):
-    try:
-        if p.stat().st_mtime < start:
-            continue
-        text = p.read_text(encoding="utf-8", errors="strict")
-    except (OSError, UnicodeDecodeError) as e:
-        print(f"run-watch: UNREADABLE {p.name} — {type(e).__name__}")
-        undelivered.append(p.name)
-        continue
-    m = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
-    if not m:
-        continue  # no frontmatter → not a proposal we emit; ignore
-    fm, body = m.groups()
-    def field(name):
-        f = re.search(rf"^{name}:\s*(\S+)\s*$", fm, re.M)
-        return f.group(1) if f else None
-    sev, topic, date = field("severity"), field("topic"), field("date")
-    if sev not in ("medium", "high"):
-        continue  # none/low stay repo-only by design
-    # SECURITY: topic/date come from model-authored frontmatter whose
-    # inputs include untrusted research reports. Without strict shape
-    # gates, `topic: ../../skills/evil` would make THIS trusted wrapper
-    # write attacker-influenced markdown into the user's agent config
-    # (path traversal out of the inbox). Allow only kebab-case topics
-    # and ISO dates, then assert the resolved parent is exactly inbox.
-    if not topic or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", topic):
-        print(f"run-watch: UNDELIVERED {p.name} — bad topic {topic!r}")
-        undelivered.append(p.name)
-        continue
-    if not date or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date):
-        print(f"run-watch: UNDELIVERED {p.name} — bad date {date!r}")
-        undelivered.append(p.name)
-        continue
-    dst = inbox / f"{date}-sota-watch-{topic}.md"
-    if dst.resolve().parent != inbox.resolve():
-        print(f"run-watch: UNDELIVERED {p.name} — path escapes inbox")
-        undelivered.append(p.name)
-        continue
-    if dst.exists():
-        continue  # idempotent: already delivered on a prior run
-    dst.write_text(
-        f"---\nstatus: pending\ncategory: automation\ndate: {date}\nsource: sota-watch\n---\n{body}"
-    )
-    print(f"run-watch: delivered {dst.name} to RSI inbox (severity={sev})")
-if undelivered:
-    print(f"run-watch: {len(undelivered)} medium/high proposal(s) NOT delivered: {undelivered}")
-    sys.exit(1)
-PYEOF
-then
-  echo "run-watch: RSI delivery reported undelivered medium/high proposals — failing unit for OnFailure" >&2
-  exit 1
-fi
-
 # Programmatic completion gate: if any topic is still due, the run did
 # not finish its job (tool missing, research degraded, model gave up,
 # max-turns clipped — all collapse to this one observable). Compare to
 # zero, not DUE_BEFORE: a topic crossing its cadence boundary mid-run
-# would fail loud, which is the correct direction. Empty due list at
-# start trivially passes.
-DUE_AFTER="$("${UV_PY[@]}" -c "from datetime import date; from pathlib import Path; from watch.topics import due_topics; print(len(due_topics(Path('topics'), date.today())))")"
+# would fail loud, which is the correct direction.
+DUE_AFTER="$("${UV_PY[@]}" "${DUE_COUNT[@]}")"
 if [ "$DUE_AFTER" -ne 0 ]; then
   echo "run-watch: $DUE_AFTER of $DUE_BEFORE due topics still unprocessed — failing unit for OnFailure" >&2
   exit 1

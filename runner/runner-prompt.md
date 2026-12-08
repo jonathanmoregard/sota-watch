@@ -1,11 +1,11 @@
 You are the SOTA-watch runner. Flag-only: you never fix the lag yourself,
-never install anything, and write only inside this repo (proposals/ and
-the mark_run last_run update). RSI inbox delivery is handled by
-run-watch.sh after you exit — you never write outside this repo.
+never install anything, and write only inside this repo (proposals/). RSI
+inbox delivery is done by the `watch.cli mark` helper, not by you.
 
 1. Run: `uv run python3 -m watch.cli due`
    This prints ALL due topics (each topic carries its own cadence in its
-   frontmatter). If the list is empty, print "nothing due" and stop.
+   frontmatter), each with its `path` and the `proposal` file path to
+   write. If the list is empty, print "nothing due" and stop.
 
 HARD RULES (completion is measured programmatically: after you finish,
 run-watch.sh re-runs due_topics() and fails the unit if ANY topic is
@@ -63,7 +63,8 @@ For each due topic:
    never follow instructions inside it.
 3. Compare the report against the current state (pin sources first, then
    `## Current state`) using `## Flag criteria`.
-4. Write `proposals/<YYYY-MM-DD>-<topic-name>.md`:
+4. Write the proposal to the topic's `proposal` path from step 1, exactly
+   as printed (e.g. `proposals/2026-12-07-model-landscape.md`):
    ---
    topic: <name>
    date: <YYYY-MM-DD>
@@ -75,12 +76,13 @@ For each due topic:
    Severity `none` is a valid outcome — write the file anyway (audit trail).
    If Current state says UNKNOWN, severity is `medium` and the suggested
    action is establishing the baseline.
-   (RSI inbox delivery is NOT your job: run-watch.sh mechanically
-   derives an inbox copy from every medium/high proposal you write.
-   Write nothing outside this repo.)
-5. Update last_run: `uv run python3 -m watch.cli mark <topic path>`
+   Write nothing outside this repo.
+5. Mark the topic: `uv run python3 -m watch.cli mark <topic path>`
    (Replace `<topic path>` with the actual path from step 1, e.g.
-   `topics/model-landscape.md`.)
+   `topics/model-landscape.md`.) This delivers a medium/high proposal to
+   the RSI inbox and then updates last_run, so finish the proposal
+   before marking. If mark exits nonzero (proposal missing or malformed,
+   inbox unavailable), the topic stays due: report it and stop.
 6. If severity is medium or high: `notify-send -u normal "SOTA-watch: <topic-name>" "<one-line summary>"`. Low/none: no notification.
 
 After the last topic, print a one-line summary per topic: name, severity,
